@@ -1,0 +1,29 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "prompt-lite"
+version = "0.1.2"
+description = "Streaming text classification of WFST light curves"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = ["numpy>=1.24", "httpx>=0.25,<1"]
+
+[project.optional-dependencies]
+mongo = ["pymongo>=4.5,<5"]
+plots = ["matplotlib>=3.7"]
+test = ["pytest>=7"]
+
+[project.scripts]
+prompt-lite = "prompt_lite.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+prompt_lite = ["resources/*.txt", "resources/*.json", "resources/*.json.gz"]
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]

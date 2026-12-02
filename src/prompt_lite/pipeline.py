@@ -1,0 +1,226 @@
+"""Streaming CPU preprocessing and asynchronous remote classification."""
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import json
+import multiprocessing
+import time
+from collections.abc import AsyncIterable
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
+from datetime import datetime, timezone
+
+from .client import APIError, BadResponse, ModelClient
+from .features import extract_features
+from .prompt import PROMPT_HASH, PROMPT_VERSION, build_messages, parse_response, system_hash
+from .schemas import Config, LightCurve, PACKAGE_VERSION, SCIENCE_VERSION
+from .selection import select_curve
+from .state import State
+
+
+def _now():
+    return datetime.now(timezone.utc).isoformat(timespec="microseconds")
+
+
+def _digest(data):
+    raw = json.dumps(data, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
+    return hashlib.sha256(raw.encode()).hexdigest()
+
+
+def _prepare(curve, night, config):
+    selection = select_curve(curve, night, config)
+    if not selection["selected_now"]:
+        return selection, None, None
+    features = extract_features(curve, night, selection, config)
+    messages = build_messages(features, selection, curve.context, object_id=curve.object_id)
+    return selection, features, messages
+
+
+def _cached(result):
+    return {**result, "cache_hit": True,
+            "status": "cached" if result["status"] == "classified" else result["status"]}
+
+
+async def _records(records):
+    if isinstance(records, AsyncIterable):
+        async for record in records:
+            yield record
+    else:
+        for record in records:
+            yield record
+
+
+class Pipeline:
+    """Use one instance as an async context manager per scheduler process."""
+    def __init__(self, config: Config | None = None, transport=None):
+        self.config = config if config is not None else Config()
+        self.transport = transport
+        self._state = None
+        self._running = {}
+        self.versions = dict(package=PACKAGE_VERSION, science=SCIENCE_VERSION,
+                             prompt=PROMPT_VERSION, system_sha256=PROMPT_HASH)
+        self.model_settings = {
+            "model": self.config.model, "model_revision": self.config.model_revision,
+            "base_url": self.config.base_url, "temperature": self.config.temperature,
+            "max_tokens": self.config.max_output_tokens,
+        }
+        if self.config.enable_thinking is not None:
+            self.model_settings["chat_template_kwargs"] = {"enable_thinking": self.config.enable_thinking}
+        self._profile_hash = _digest([self.versions, self.model_settings,
+                                      self.config.science_signature()])
+
+    async def __aenter__(self):
+        if self._state is not None:
+            raise RuntimeError("Pipeline is already open")
+        self._client = ModelClient(self.config, self.transport)
+        try:
+            self._state = State(self.config.state_path)
+            if self.config.cpu_workers == 1:
+                self._pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="prompt-lite")
+            else:
+                self._pool = ProcessPoolExecutor(self.config.cpu_workers,
+                                                  mp_context=multiprocessing.get_context("spawn"))
+        except BaseException:
+            if self._state is not None:
+                self._state.close()
+                self._state = None
+            await self._client.close()
+            raise
+        return self
+
+    async def __aexit__(self, exc_type, exc, tb):
+        active = list(self._running.values())
+        for task in active:
+            task.cancel()
+        try:
+            await asyncio.gather(*active, return_exceptions=True)
+            await self._client.close()
+        finally:
+            await asyncio.to_thread(self._pool.shutdown, wait=True, cancel_futures=True)
+            self._state.close()
+            self._state = None
+
+    def _start(self, result, curve, night):
+        previous_selected, previous = self._state.history(curve.object_id, night)
+        result.update(
+            source_revision=curve.source_revision, input_hash=curve.input_hash,
+            quality=curve.quality, photometry_kind=curve.photometry_kind,
+            started_utc=_now(), selected_now=False, ever_selected=previous_selected,
+            previous_result=previous, selection=None, features=None, status="input_error",
+            label=None, unsure_preference=None, tde_candidate=None, error=None,
+            model_settings=self.model_settings.copy(), versions=self.versions.copy(),
+            science_settings=self.config.science_signature(), cache_hit=False,
+            user_prompt=None, raw_response=None, attempts=0, request_id=None, usage=None,
+        )
+
+    async def _call(self, result, messages):
+        system = messages[0]["content"]
+        digest = system_hash(system)
+        result["versions"]["system_sha256"] = digest
+        self._state.archive_prompt(digest, system)
+        result["user_prompt"] = messages[-1]["content"]
+        payload = {"model": self.config.model, "temperature": self.config.temperature,
+                   "max_tokens": self.config.max_output_tokens, "messages": messages}
+        if "chat_template_kwargs" in self.model_settings:
+            payload["chat_template_kwargs"] = self.model_settings["chat_template_kwargs"]
+        try:
+            body, result["attempts"], result["request_id"] = await self._client.complete(payload)
+        except BadResponse as exc:
+            result.update(status="parse_error", attempts=exc.attempts, raw_response=exc.raw,
+                          request_id=exc.request_id, error=str(exc))
+            return
+        except APIError as exc:
+            result.update(status="api_error", attempts=exc.attempts,
+                          request_id=exc.request_id, error=str(exc))
+            return
+        result.update(raw_response=body, usage=body.get("usage"))
+        try:
+            classification = parse_response(body["choices"][0]["message"]["content"])
+        except (ValueError, TypeError) as exc:
+            result.update(status="parse_error", error=str(exc))
+        else:
+            result.update(status="classified", **classification)
+
+    async def _run(self, key, curve, night):
+        start = time.monotonic()
+        result = {"object_id": curve.object_id, "as_of_night": night, "job_key": key}
+        self._start(result, curve, night)
+        loop = asyncio.get_running_loop()
+        try:
+            selection, features, messages = await loop.run_in_executor(
+                self._pool, _prepare, curve, night, self.config)
+        except (ValueError, KeyError, IndexError, TypeError, ArithmeticError) as exc:
+            result.update(status="input_error", error=f"{type(exc).__name__}: {exc}")
+        else:
+            selected = bool(selection["selected_now"])
+            result.update(selection=selection, features=features, selected_now=selected,
+                          ever_selected=result["ever_selected"] or selected)
+            if selected:
+                await self._call(result, messages)
+            else:
+                invalid = selection.get("reasons") == ["invalid_photometry"]
+                result["status"] = "insufficient_data" if invalid else "not_selected"
+        result.update(finished_utc=_now(), elapsed_seconds=round(time.monotonic() - start, 6))
+        await self._state.save(result)
+        return result
+
+    async def classify_one(self, curve: LightCurve, *, as_of_night: int) -> dict:
+        if self._state is None:
+            raise RuntimeError("Use Pipeline in an async with block")
+        if not isinstance(curve, LightCurve):
+            raise TypeError("Expected an adapted LightCurve")
+        if type(as_of_night) is not int:
+            raise ValueError("as_of_night must be an integer observatory night")
+        key = _digest([self._profile_hash, curve.object_id, curve.source_revision,
+                       curve.input_hash, curve.context, as_of_night])
+        other = self._running.get(key)
+        if other is not None:
+            result = await asyncio.shield(other)
+            return (_cached(result) if result["status"] in {"classified", "not_selected", "insufficient_data"}
+                    else dict(result))
+        cached = self._state.cached(key)
+        if cached is not None:
+            return _cached(cached)
+        task = asyncio.create_task(self._run(key, curve, as_of_night))
+        self._running[key] = task
+
+        def finished(done):
+            self._running.pop(key, None)
+            if not done.cancelled():
+                done.exception()  # retrieve errors even when a waiting caller was cancelled
+
+        task.add_done_callback(finished)
+        return await asyncio.shield(task)
+
+    async def classify_many(self, records, *, as_of_night: int):
+        """Yield in completion order. Bound total live curves even for slow sources."""
+        limit = 2 * (self.config.concurrency + self.config.cpu_workers)
+        stream = _records(records)
+        pending = set()
+        reader = None
+        exhausted = False
+        try:
+            while pending or not exhausted:
+                if reader is None and not exhausted and len(pending) < limit:
+                    reader = asyncio.create_task(anext(stream))
+                active = pending | ({reader} if reader is not None else set())
+                done, _ = await asyncio.wait(active, return_when=asyncio.FIRST_COMPLETED)
+                if reader is not None and reader in done:
+                    done.remove(reader)
+                    try:
+                        curve = reader.result()
+                    except StopAsyncIteration:
+                        exhausted = True
+                    else:
+                        pending.add(asyncio.create_task(self.classify_one(curve, as_of_night=as_of_night)))
+                    reader = None
+                for task in done:
+                    pending.remove(task)
+                    yield task.result()
+        finally:
+            if reader is not None:
+                pending.add(reader)
+            for task in pending:
+                task.cancel()
+            await asyncio.gather(*pending, return_exceptions=True)
+            await stream.aclose()

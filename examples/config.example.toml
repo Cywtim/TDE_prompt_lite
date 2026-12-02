@@ -1,0 +1,22 @@
+[selection]
+mode = "rising"
+max_missing_nights = 40
+night_timezone = "Asia/Shanghai"
+night_boundary_hour = 12
+color_gap_days = 1.0
+
+[model]
+base_url = "https://api.llm.ustc.edu.cn/v1"
+model = "qwen3.8-chat"
+# The project Qwen endpoint accepts chat_template_kwargs. Omit this line for generic endpoints.
+enable_thinking = false
+api_key_env = "PROMPT_LITE_API_KEY"
+temperature = 0.0
+max_output_tokens = 250
+
+[batch]
+concurrency = 16
+cpu_workers = 1
+max_attempts = 3
+timeout_seconds = 90.0
+state_path = "state/requests.sqlite"
