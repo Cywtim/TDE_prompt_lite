@@ -1,6 +1,7 @@
 [selection]
-mode = "rising"
-max_missing_nights = 40
+mode = "mad_active"
+activity_sigma = 3.0
+max_missing_nights = 100
 night_timezone = "Asia/Shanghai"
 night_boundary_hour = 12
 color_gap_days = 1.0

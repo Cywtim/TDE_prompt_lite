@@ -6,7 +6,7 @@ from tempfile import TemporaryDirectory
 from prompt_lite import Config, from_wfst_csv, from_wfst_sources, select_curve, extract_features
 
 
-CFG = Config()
+CFG = Config(selection_mode="rising")
 
 
 def row(night, f, b="g", e=1):
@@ -63,10 +63,10 @@ class GateTests(unittest.TestCase):
         self.assertFalse(gate(rows, 5)["selected_now"])
 
     def test_gap_boundaries(self):
-        for nights, expected in [([1, 42, 43], True), ([1, 7, 44], False)]:
+        for nights, expected in [([1, 102, 103], True), ([1, 7, 104], False)]:
             self.assertEqual(gate([row(n, f) for f,n in enumerate(nights)], nights[-1])["selected_now"], expected)
-        for dates, expected in [((1, 7, 3, 9), True), ((1, 42, 1, 42), True),
-                                ((1, 43, 1, 43), False), ((1, 7, 10, 44), False)]:
+        for dates, expected in [((1, 7, 3, 9), True), ((1, 102, 1, 102), True),
+                                ((1, 103, 1, 103), False), ((1, 7, 10, 104), False)]:
             n, n2, m, m2 = dates
             rows = [row(n, 8), row(n2, 12), row(m, 20, "r"), row(m2, 25, "r")]
             self.assertEqual(gate(rows, max(dates))["selected_now"], expected)
@@ -83,6 +83,64 @@ class GateTests(unittest.TestCase):
     def test_cannot_skip_decline_or_mix_pairs(self):
         self.assertFalse(gate([row(1, 1),row(2, 3),row(3, 2),row(4, 4)],4)["selected_now"])
         self.assertFalse(gate([row(1, 1),row(2, 2, "r"),row(3, 3)],3)["selected_now"])
+
+
+class ActiveTailTests(unittest.TestCase):
+    def select(self, values, *, error=1, cfg=None):
+        rows = [row(i, f, e=error) for i, f in enumerate(values)]
+        return select_curve(from_wfst_sources("x", rows), len(rows)-1, cfg or Config())
+
+    def test_rise_plateau_and_post_peak(self):
+        for tail in ([8, 16], [12, 12], [16, 8]):
+            with self.subTest(tail=tail):
+                gate = self.select([0, 0, 0, *tail])
+                trigger, = gate["triggers"]
+                self.assertEqual(trigger["rule"], "mad_two_elevated_nights")
+                info = trigger["evidence"]["g"]
+                self.assertEqual(info["baseline_ujy"], 0)
+                self.assertEqual(info["excess_ujy"], tail)
+        for values in ([0, 0, 0, 40], [0, 0, 40, 0], [0, 0, 1, 2], [0, 0, -8, -16]):
+            self.assertFalse(self.select(values)["selected_now"])
+        self.assertFalse(self.select([0, 0, 8, 16], error=6)["selected_now"])
+
+    def test_mad_and_threshold(self):
+        values = [-1, 0, 1, 0, -1, 1, 4, 5]
+        self.assertFalse(self.select(values)["selected_now"])
+        gate = self.select(values, cfg=Config(activity_sigma=2))
+        info = gate["triggers"][0]["evidence"]["g"]
+        self.assertAlmostEqual(info["baseline_scatter_ujy"], 1.4826)
+        self.assertEqual(info["threshold_sigma"], 2)
+
+    def test_sparse_history(self):
+        gate = self.select([0, 16, 8])
+        trigger, = gate["triggers"]
+        self.assertEqual(trigger["rule"], "recent_two_nights_above_reference")
+        self.assertNotIn("baseline_ujy", trigger["evidence"]["g"])
+        for values in ([0, 16], [0, 1, 16], [12, 8, 1]):
+            self.assertFalse(self.select(values)["selected_now"])
+
+    def test_as_of_gap_and_updated_band(self):
+        rows = [row(0, 0), row(1, 0), row(80, 12), row(182, 8), row(183, 0)]
+        curve = from_wfst_sources("x", rows)
+        self.assertEqual(select_curve(curve, 182, Config())["reasons"], ["gap_limit_exceeded"])
+        self.assertTrue(select_curve(curve, 182, Config(max_missing_nights=101))["selected_now"])
+        curve.quality["updated_bands"] = ["r"]
+        self.assertFalse(select_curve(curve, 182, Config(max_missing_nights=101))["selected_now"])
+
+    def test_default_allows_exactly_100_missing_nights(self):
+        curve = from_wfst_sources("x", [row(0, 0), row(1, 0), row(80, 12), row(181, 8)])
+        trigger, = select_curve(curve, 181, Config())["triggers"]
+        self.assertEqual(trigger["missing_nights"], 100)
+        self.assertFalse(select_curve(curve, 181, Config(max_missing_nights=40))["selected_now"])
+
+    def test_declining_tail_keeps_earlier_peak_in_features(self):
+        curve = from_wfst_sources("x", [row(i, f) for i, f in enumerate([0, 0, 10, 20, 32, 22, 13, 9])])
+        selection = select_curve(curve, 7, Config())
+        self.assertTrue(selection["selected_now"])
+        features = extract_features(curve, 7, selection, Config())
+        event = features["events_by_band"]["g"]
+        self.assertEqual(event["supported_peak"]["night"], 4)
+        self.assertLess(event["decline_from_peak"]["rate_ujy_per_day"], 0)
 
 
 class FeatureTests(unittest.TestCase):

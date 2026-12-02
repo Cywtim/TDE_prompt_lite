@@ -51,7 +51,7 @@ def test_gate_cache_concurrency_and_resume(tmp_path):
             assert row["status"] == "cached" and len(requests) == 1
             older = await resumed.classify_one(selected, as_of_night=60001)
             assert older["previous_result"] is None and not older["ever_selected"]
-            later = curve("SECRET_OBJECT", [0.03, 0.04, 0.06, 0.045])
+            later = curve("SECRET_OBJECT", [0.03, 0.04, 0.06, 0.03])
             row = await resumed.classify_one(later, as_of_night=60003)
             assert row["status"] == "not_selected" and row["ever_selected"]
             assert row["previous_result"]["label"] == "Unsure" and row["label"] is None

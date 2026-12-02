@@ -11,8 +11,8 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import numpy as np
 
-PACKAGE_VERSION = "0.1.2"
-SCIENCE_VERSION = "wfst-1"
+PACKAGE_VERSION = "0.1.4"
+SCIENCE_VERSION = "wfst-2"
 
 
 @dataclass(frozen=True, slots=True)
@@ -34,8 +34,8 @@ class LightCurve:
 class Config:
     """Create programmatically or load the named sections of an explicit TOML file."""
 
-    selection_mode: str = "rising"
-    max_missing_nights: int = 40
+    selection_mode: str = "mad_active"
+    max_missing_nights: int = 100
     night_timezone: str = "Asia/Shanghai"
     night_boundary_hour: int = 12
     color_gap_days: float = 1.0
@@ -53,10 +53,14 @@ class Config:
     rpm: int | None = None
     tpm: int | None = None
     state_path: str | None = None
+    activity_sigma: float = 3.0
 
     def __post_init__(self):
-        if self.selection_mode not in ("rising", "all_updated"):
-            raise ValueError("selection_mode must be rising or all_updated")
+        if self.selection_mode not in ("mad_active", "rising", "all_updated"):
+            raise ValueError("selection_mode must be mad_active, rising or all_updated")
+        if (type(self.activity_sigma) not in (float, int) or not isfinite(self.activity_sigma)
+                or self.activity_sigma <= 0):
+            raise ValueError("activity_sigma must be finite and positive")
         for key in ("concurrency", "cpu_workers", "max_attempts", "max_output_tokens", "rpm", "tpm"):
             v = getattr(self, key)
             if v is None and key in ("rpm", "tpm"):
@@ -90,7 +94,7 @@ class Config:
 
     def science_signature(self) -> dict:
         return {key: getattr(self, key) for key in (
-            "selection_mode", "max_missing_nights", "night_timezone",
+            "selection_mode", "activity_sigma", "max_missing_nights", "night_timezone",
             "night_boundary_hour", "color_gap_days",
         )}
 
@@ -100,7 +104,7 @@ class Config:
         with path.open("rb") as reader:
             sections = tomllib.load(reader)
         keys = {
-            "selection": {"mode", "max_missing_nights", "night_timezone", "night_boundary_hour", "color_gap_days"},
+            "selection": {"mode", "activity_sigma", "max_missing_nights", "night_timezone", "night_boundary_hour", "color_gap_days"},
             "model": {"base_url", "model", "api_key_env", "model_revision", "temperature",
                       "enable_thinking", "max_output_tokens"},
             "batch": {"concurrency", "cpu_workers", "timeout_seconds", "max_attempts", "rpm", "tpm", "state_path"},

@@ -5,29 +5,7 @@ import math
 
 import numpy as np
 
-from .selection import nightly_series
-
-
-def _quiet_reference(s, anchor):
-    """Require at least two mutually consistent pre-trigger nights to propose a baseline."""
-    stop = anchor + 1
-    f, e = s.flux[:stop], s.error[:stop]
-    if len(f) < 2:
-        return None
-    stable = np.abs(np.diff(f)) <= 2 * np.hypot(e[:-1], e[1:])
-    centres = ((f[:-1] + f[1:]) / 2)[stable]
-    if not len(centres):
-        return None
-    # The lower supported flux level is a candidate quiescent level in the observed band.
-    level = float(np.quantile(centres, .25, method="lower"))
-    scale = float(np.median(e))
-    mask = np.abs(f - level) <= 2 * np.hypot(e, scale)
-    if np.count_nonzero(mask) < 2:
-        return None
-    level = float(np.median(f[mask]))
-    scatter = float(1.4826 * np.median(np.abs(f[mask] - level)))
-    level_error = float(max(scatter, np.median(e[mask])) / math.sqrt(np.count_nonzero(mask)))
-    return level, scatter, level_error
+from .selection import nightly_series, quiet_reference
 
 
 def _rate(s, first, last):
@@ -57,11 +35,11 @@ def _supported_high(s, end, begin=0):
     return pair if s.flux[pair] <= s.flux[pair + 1] else pair + 1
 
 
-def _band_features(s, anchor):
+def _band_features(s, anchor, baseline_stop):
     f, e = s.flux, s.error
     end = len(f) - 1
     start = _last_rise_start(s, anchor)
-    baseline = _quiet_reference(s, anchor)
+    baseline = quiet_reference(s, baseline_stop)
     state = "onset_unconstrained"
     onset = previous = None
     boundary = None
@@ -97,7 +75,8 @@ def _band_features(s, anchor):
     high = _supported_high(s, local, 0 if boundary is None else boundary + 1)
     if high is not None:
         high_to_low = f[high] - f[local]
-        if high_to_low > 3 * np.hypot(e[high], e[local]) and end > local:
+        rebound = f[local + 1:] - f[local] > 3 * np.hypot(e[local + 1:], e[local])
+        if high_to_low > 3 * np.hypot(e[high], e[local]) and np.any(rebound):
             state, onset, start = "possible_rebrightening_boundary_uncertain", None, local
             previous = {"earlier_supported_high": s.sample(high), "later_low": s.sample(local),
                         "return_to_baseline_confirmed": False}
@@ -199,7 +178,8 @@ def extract_features(curve, as_of_night, selection, config):
             anchor = max(len(s.night) - 3, 0)
         else:
             anchor = int(np.searchsorted(s.night, anchors.get(band, first_trigger)))
-        events[band], histories[band], starts[band] = _band_features(s, anchor)
+        baseline_stop = anchor if config.selection_mode == "mad_active" and band in anchors else anchor + 1
+        events[band], histories[band], starts[band] = _band_features(s, anchor, baseline_stop)
     colors = {}
     for a, b in (("g", "r"), ("u", "g")):
         if a in starts and b in starts:

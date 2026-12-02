@@ -3,7 +3,7 @@ import hashlib
 import json
 from importlib.resources import files
 
-PROMPT_VERSION = "lite_v3"
+PROMPT_VERSION = "lite_v4"
 _RESOURCES = files(__package__).joinpath("resources")
 _RULES = _RESOURCES.joinpath("system_lite_v1.txt").read_text(encoding="utf-8").strip()
 

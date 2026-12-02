@@ -43,14 +43,15 @@ async def classify_docs(documents, sink, reference_night):
 
 ## 科学口径
 
-- 同一波段最近三夜严格增亮，或两个不同波段各自最近两夜严格增亮，均可触发。同波段同夜测光先按误差合并。默认合计最多缺 40 晚，整个证据窗口含首尾最多 43 晚，至少一个参与波段更新到参考夜。
-- 初筛只确定可观测的增亮。事件段和历史摘要分别进入 prompt，长空档和稀疏边界会限制起点、峰值及完整上升时长的判断。颜色配对有独立时间限制。
+- 默认 `[selection].mode = "mad_active"`。每个当晚有有效更新的波段独立判断，同夜测光按逆方差合并。留出最近两个观测夜，用此前同波段的静稳测量估计基线和散布（1.4826 × MAD）。最近两夜都高于基线至少 `activity_sigma` 倍综合误差时入选，默认 3 倍。综合误差按平方和合并当夜测光误差、基线散布和基线估计误差。正在上升、亮平台、峰后仍亮均可触发。
+- 缺少可估计的静稳基线时，改用倒数第三个观测夜作参照。末两夜都须比参照夜显著偏亮，以两夜测光误差的平方和开根号判断；此时只记录相对变化。至少需要同波段三个观测夜。两晚支持点之间（回退时为三晚证据区间）默认最多缺 100 夜（含 100）。历史静稳基线可以更早。
+- 原有单波段三夜或双波段各两夜连续上升的规则可用 `mode = "rising"`。已有配置若显式指定了该模式，切换到 `mad_active` 即使用新规则。
 - 模型回答 `TDE`，或回答 `Unsure` 且 `unsure_preference=TDE` 时，`tde_candidate` 为真。筛选未通过和请求失败均保留处理状态。用全部标注天体计算端到端召回率。
-- 内置 `lite_v3` 按远端默认模板的顺序使用 12 个 WFST 文本示例（TDE 2、SN 2、AGN 2、Others 6）。源 ID 和标签取自固定提交，测光元数据和派生特征取自本地对应的 `analysis.md` 第 1、2 节，报告中的 Label 行由模板标签取代。包内自带这些文本。待分类天体与某个示例同 ID 时，自动剔除该例；直接调用 `build_messages` 时可传 `object_id`。可用 `prompt-lite inspect` 查看实际请求，用 `prompt-lite reference` 查看旧 ZTF 实验对 C0626 的冻结请求。[远端默认模板](https://github.com/Cywtim/TDE_prompt/blob/9e886f195674591f2d5e6ae39461b3527aa381a8/templates/fewshot.json)
+- 内置 `lite_v4` 按远端默认模板的顺序使用 12 个 WFST 文本示例（TDE 2、SN 2、AGN 2、Others 6）。源 ID 和标签取自固定提交，测光元数据和派生特征取自本地对应的 `analysis.md` 第 1、2 节，报告中的 Label 行由模板标签取代。包内自带这些文本。待分类天体与某个示例同 ID 时，自动剔除该例；直接调用 `build_messages` 时可传 `object_id`。可用 `prompt-lite inspect` 查看实际请求，用 `prompt-lite reference` 查看旧 ZTF 实验对 C0626 的冻结请求。[远端默认模板](https://github.com/Cywtim/TDE_prompt/blob/9e886f195674591f2d5e6ae39461b3527aa381a8/templates/fewshot.json)
 
 ## 验证与容量
 
-源码发行包 `prompt_lite-0.1.2.tar.gz` 含服务器脚本、配置、运行说明与测试。解压后在该目录安装即可。wheel 提供可导入的库和 `prompt-lite` 命令。
+源码发行包 `prompt_lite-0.1.4.tar.gz` 含服务器脚本、配置、运行说明与测试。解压后在该目录安装即可。wheel 提供可导入的库和 `prompt-lite` 命令。
 
 ```sh
 python examples/benchmark.py --objects 10000 --history-nights 50 --workers 2

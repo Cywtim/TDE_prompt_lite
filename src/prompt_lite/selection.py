@@ -1,4 +1,4 @@
-"""Lightweight observed rises. All comparisons are within one band and use closed nights."""
+"""Nightly activity and rise selection. All comparisons are within one band and use closed nights."""
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -58,8 +58,63 @@ def nightly_series(curve, as_of_night, *, latest=None):
     return bands
 
 
+def quiet_reference(s, stop):
+    """Require at least two mutually consistent pre-trigger nights to propose a baseline."""
+    f, e = s.flux[:stop], s.error[:stop]
+    if len(f) < 2:
+        return None
+    stable = np.abs(np.diff(f)) <= 2 * np.hypot(e[:-1], e[1:])
+    centres = ((f[:-1] + f[1:]) / 2)[stable]
+    if not len(centres):
+        return None
+    # The lower supported flux level is a candidate quiescent level in the observed band.
+    level = float(np.quantile(centres, .25, method="lower"))
+    scale = float(np.median(e))
+    mask = np.abs(f - level) <= 2 * np.hypot(e, scale)
+    if np.count_nonzero(mask) < 2:
+        return None
+    level = float(np.median(f[mask]))
+    scatter = float(1.4826 * np.median(np.abs(f[mask] - level)))
+    level_error = float(max(scatter, np.median(e[mask])) / np.sqrt(np.count_nonzero(mask)))
+    return level, scatter, level_error
+
+
+def _active_tail(band, series, config):
+    """Test the two latest independent nights against earlier same-band photometry."""
+    n = len(series.night)
+    if n < 3:
+        return None, "insufficient_nights"
+    baseline = quiet_reference(series, n - 2)
+    if baseline is None:
+        # Short or steadily rising history may have no supported quiet pair.
+        # Compare both tail nights to a nearby third night, with its uncertainty.
+        first = n - 3
+        level, scatter, level_error = float(series.flux[first]), 0.0, float(series.error[first])
+        rule = "recent_two_nights_above_reference"
+        reference = {"reference_sample": series.sample(first)}
+    else:
+        first = n - 2
+        level, scatter, level_error = baseline
+        rule = "mad_two_elevated_nights"
+        reference = {"baseline_ujy": level, "baseline_scatter_ujy": scatter,
+                     "baseline_error_ujy": level_error, "history_nights": n - 2}
+    span = int(series.night[-1]) - int(series.night[first]) + 1
+    missing = span - (n - first)
+    if missing > config.max_missing_nights:
+        return None, "gap_limit_exceeded"
+    noise = np.hypot(series.error[-2:], np.hypot(scatter, level_error))
+    excess = series.flux[-2:] - level
+    if not np.all(excess >= config.activity_sigma * noise):
+        return None, "tail_not_significantly_elevated"
+    evidence = {**reference, "samples": [series.sample(i) for i in range(first, n)],
+                "excess_ujy": excess.tolist(), "combined_error_ujy": noise.tolist(),
+                "threshold_sigma": config.activity_sigma}
+    return {"rule": rule, "bands": [band], "evidence": {band: evidence},
+            "span_nights": span, "missing_nights": missing}, None
+
+
 def select_curve(curve, as_of_night: int, config):
-    bands = nightly_series(curve, as_of_night, latest=3)
+    bands = nightly_series(curve, as_of_night, latest=None if config.selection_mode == "mad_active" else 3)
     result = {"selected_now": False, "as_of_night": int(as_of_night), "reasons": [], "triggers": []}
     updated = curve.quality.get("updated_bands", bands)
     current = {b for b, s in bands.items() if b in updated and s.night[-1] == as_of_night}
@@ -68,6 +123,19 @@ def select_curve(curve, as_of_night: int, config):
         return result
     if config.selection_mode == "all_updated":
         result.update(selected_now=True, triggers=[{"rule": "all_updated", "bands": [], "evidence": {}}])
+        return result
+
+    if config.selection_mode == "mad_active":
+        reasons = set()
+        for band in sorted(current):
+            trigger, reason = _active_tail(band, bands[band], config)
+            if trigger is None:
+                reasons.add(reason)
+            else:
+                result["triggers"].append(trigger)
+        result["selected_now"] = bool(result["triggers"])
+        if not result["selected_now"]:
+            result["reasons"] = sorted(reasons)
         return result
 
     candidates = [((b,), 3, "single_band_three_nights") for b in bands]

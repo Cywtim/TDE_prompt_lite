@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "prompt-lite"
-version = "0.1.2"
+version = "0.1.4"
 description = "Streaming text classification of WFST light curves"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -26,4 +26,4 @@ prompt_lite = ["resources/*.txt", "resources/*.json", "resources/*.json.gz"]
 
 [tool.pytest.ini_options]
 pythonpath = ["src"]
-testpaths = ["tests"]
+testpaths = ["tests", "test"]

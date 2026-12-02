@@ -200,6 +200,8 @@ def change_documents(cache, args, config):
         ref = cache.execute("SELECT body FROM contexts WHERE oid=?", (oid,)).fetchone()
         context = json.loads(ref[0]) if ref else {}
         after = args.as_of_night - config.max_missing_nights - 2
+        if config.selection_mode == "mad_active":
+            after = None  # The quiet reference can precede the recent-night window.
         recent = from_wfst_sources(oid, points(oid, after), config=config, context=context,
                                    photometry_kind=args.photometry_kind)
         changed_rows = cache.execute(
@@ -213,7 +215,7 @@ def change_documents(cache, args, config):
         changed_points = set(data_tuples(fresh))
         bands = sorted({point[1] for point in data_tuples(recent) if point in changed_points})
         recent = tag_updates(recent, bands)
-        if select_curve(recent, args.as_of_night, config)["selected_now"]:
+        if after is not None and select_curve(recent, args.as_of_night, config)["selected_now"]:
             yield {"objectID": oid, "sources": points(oid), "context": context, "updated_bands": bands}
         else:
             yield {"objectID": oid, "_curve": recent}

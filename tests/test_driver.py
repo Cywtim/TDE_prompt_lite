@@ -69,7 +69,7 @@ def test_incremental_matches_full_history_and_can_replay(tmp_path):
     seed = tmp_path / "seed"
     delta = tmp_path / "updates"
     cache = tmp_path / "point-cache"
-    old = [change(60900, 0.001), change(61000, 0.001), change(61001, 0.005)]
+    old = [change(60900, 0.001), change(60901, 0.001), change(61001, 0.012)]
     write_rows(seed, old)
     invoke(tmp_path, "--changes", seed, "--seed-only", "--point-cache", cache, night=61001)
     fresh = change(61002, 0.009)

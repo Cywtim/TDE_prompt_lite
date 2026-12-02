@@ -1,3 +1,6 @@
 include DESIGN.md
 recursive-include examples *.py *.toml *.md
 recursive-include tests *.py
+recursive-include test *.py *.csv *.md
+include test/mad_active_additional.png
+include test/mad_active_100_nights.png
