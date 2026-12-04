@@ -7,3 +7,11 @@ __pycache__/
 /dist/
 .env
 /config.toml
+
+# Server runtime data
+/state/*
+!/state/.gitkeep
+/work/*
+!/work/.gitkeep
+/results/*
+!/results/.gitkeep
