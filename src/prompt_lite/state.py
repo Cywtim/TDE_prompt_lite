@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import json
 import sqlite3
+import time
 from pathlib import Path
 
 
@@ -13,7 +14,17 @@ class State:
             Path(path).expanduser().parent.mkdir(parents=True, exist_ok=True)
         # An empty filename opens a private temporary database. It can spill to disk.
         self.db = sqlite3.connect(str(Path(path).expanduser()) if path else "", timeout=15)
-        self.db.execute("PRAGMA journal_mode=WAL")
+        # Concurrent first opens can receive SQLITE_BUSY immediately while switching to WAL.
+        deadline = time.monotonic() + 15
+        while True:
+            try:
+                self.db.execute("PRAGMA journal_mode=WAL").fetchone()
+                break
+            except sqlite3.OperationalError as exc:
+                if str(exc) != "database is locked" or time.monotonic() >= deadline:
+                    self.db.close()
+                    raise
+                time.sleep(0.05)
         self.db.executescript("""
             CREATE TABLE IF NOT EXISTS system_prompts (
                 sha256 TEXT PRIMARY KEY, content TEXT NOT NULL

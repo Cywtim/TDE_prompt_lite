@@ -9,10 +9,13 @@ import time
 from collections.abc import AsyncIterable
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 from datetime import datetime, timezone
+from functools import partial
 
-from .client import APIError, BadResponse, ModelClient
+from .client import APIError, BadResponse, ModelClient, response_text
 from .features import extract_features
-from .prompt import PROMPT_HASH, PROMPT_VERSION, build_messages, parse_response, system_hash
+from .plotting import lightcurve_png
+from .report_v2 import target_report
+from .prompt import EXAMPLES_HASH, PROMPT_HASH, PROMPT_VERSION, build_messages, parse_response, reference_plots_hash, system_hash
 from .schemas import Config, LightCurve, PACKAGE_VERSION, SCIENCE_VERSION
 from .selection import select_curve
 from .state import State
@@ -27,17 +30,18 @@ def _digest(data):
     return hashlib.sha256(raw.encode()).hexdigest()
 
 
-def _prepare(curve, night, config):
+def prepare_request(curve, night, config):
     selection = select_curve(curve, night, config)
     if not selection["selected_now"]:
-        return selection, None, None
+        return selection, None, None, None
     features = extract_features(curve, night, selection, config)
-    messages = build_messages(features, selection, curve.context, object_id=curve.object_id)
-    return selection, features, messages
+    png = lightcurve_png(curve, night) if config.include_lightcurve_image else None
+    messages = build_messages(target_report(curve, night), object_id=curve.object_id, image_png=png)
+    return selection, features, messages, hashlib.sha256(png).hexdigest() if png is not None else None
 
 
 def _cached(result):
-    return {**result, "cache_hit": True,
+    return {**result, "cache_hit": True, "api_elapsed_seconds": None,
             "status": "cached" if result["status"] == "classified" else result["status"]}
 
 
@@ -58,7 +62,7 @@ class Pipeline:
         self._state = None
         self._running = {}
         self.versions = dict(package=PACKAGE_VERSION, science=SCIENCE_VERSION,
-                             prompt=PROMPT_VERSION, system_sha256=PROMPT_HASH)
+                             prompt=PROMPT_VERSION, system_sha256=PROMPT_HASH, fewshot_text_sha256=EXAMPLES_HASH)
         self.model_settings = {
             "model": self.config.model, "model_revision": self.config.model_revision,
             "base_url": self.config.base_url, "temperature": self.config.temperature,
@@ -66,6 +70,9 @@ class Pipeline:
         }
         if self.config.enable_thinking is not None:
             self.model_settings["chat_template_kwargs"] = {"enable_thinking": self.config.enable_thinking}
+        if self.config.include_lightcurve_image:
+            self.model_settings["include_lightcurve_image"] = True
+            self.versions["fewshot_plots_sha256"] = reference_plots_hash()
         self._profile_hash = _digest([self.versions, self.model_settings,
                                       self.config.science_signature()])
 
@@ -96,9 +103,18 @@ class Pipeline:
             await asyncio.gather(*active, return_exceptions=True)
             await self._client.close()
         finally:
-            await asyncio.to_thread(self._pool.shutdown, wait=True, cancel_futures=True)
-            self._state.close()
-            self._state = None
+            shutdown = partial(self._pool.shutdown, wait=True, cancel_futures=True)
+            try:
+                try:
+                    pending = asyncio.get_running_loop().run_in_executor(None, shutdown)
+                except RuntimeError:
+                    # A synchronous host can finalize its pipeline after executor teardown.
+                    shutdown()
+                else:
+                    await pending
+            finally:
+                self._state.close()
+                self._state = None
 
     def _start(self, result, curve, night):
         previous_selected, previous = self._state.history(curve.object_id, night)
@@ -110,7 +126,7 @@ class Pipeline:
             label=None, unsure_preference=None, tde_candidate=None, error=None,
             model_settings=self.model_settings.copy(), versions=self.versions.copy(),
             science_settings=self.config.science_signature(), cache_hit=False,
-            user_prompt=None, raw_response=None, attempts=0, request_id=None, usage=None,
+            user_prompt=None, raw_response=None, attempts=0, request_id=None, usage=None, api_elapsed_seconds=None,
         )
 
     async def _call(self, result, messages):
@@ -118,13 +134,16 @@ class Pipeline:
         digest = system_hash(system)
         result["versions"]["system_sha256"] = digest
         self._state.archive_prompt(digest, system)
-        result["user_prompt"] = messages[-1]["content"]
+        content = messages[-1]["content"]
+        result["user_prompt"] = content if isinstance(content, str) else content[-1]["text"]
         payload = {"model": self.config.model, "temperature": self.config.temperature,
                    "max_tokens": self.config.max_output_tokens, "messages": messages}
         if "chat_template_kwargs" in self.model_settings:
             payload["chat_template_kwargs"] = self.model_settings["chat_template_kwargs"]
+        attempt_seconds = []
         try:
-            body, result["attempts"], result["request_id"] = await self._client.complete(payload)
+            body, result["attempts"], result["request_id"] = await self._client.complete(
+                payload, attempt_seconds=attempt_seconds)
         except BadResponse as exc:
             result.update(status="parse_error", attempts=exc.attempts, raw_response=exc.raw,
                           request_id=exc.request_id, error=str(exc))
@@ -133,13 +152,28 @@ class Pipeline:
             result.update(status="api_error", attempts=exc.attempts,
                           request_id=exc.request_id, error=str(exc))
             return
+        finally:
+            if attempt_seconds:
+                result["api_elapsed_seconds"] = round(sum(attempt_seconds), 6)
         result.update(raw_response=body, usage=body.get("usage"))
+        parsed = parse_response(response_text(body))
+        classification = parsed.get("classification") if isinstance(parsed, dict) else None
+        if not isinstance(classification, dict) or not isinstance(classification.get("label"), str) or "error" in parsed:
+            error = parsed.get("error") if isinstance(parsed, dict) else None
+            result.update(status="parse_error", error=error or "Missing v2 classification.label")
+            return
         try:
-            classification = parse_response(body["choices"][0]["message"]["content"])
-        except (ValueError, TypeError) as exc:
+            json.dumps(parsed, allow_nan=False)
+        except ValueError as exc:
             result.update(status="parse_error", error=str(exc))
-        else:
-            result.update(status="classified", **classification)
+            return
+        label = classification["label"]
+        preference = classification.get("unsure_preference")
+        result.update(status="classified", model_output=parsed, label=label, unsure_preference=preference,
+                      tde_candidate=label == "TDE" or (label == "Unsure" and preference == "TDE"))
+        reasoning = parsed.get("reasoning")
+        if isinstance(reasoning, dict):
+            result["evidence_summary"] = reasoning.get("primary_signal")
 
     async def _run(self, key, curve, night):
         start = time.monotonic()
@@ -147,8 +181,8 @@ class Pipeline:
         self._start(result, curve, night)
         loop = asyncio.get_running_loop()
         try:
-            selection, features, messages = await loop.run_in_executor(
-                self._pool, _prepare, curve, night, self.config)
+            selection, features, messages, image_sha = await loop.run_in_executor(
+                self._pool, prepare_request, curve, night, self.config)
         except (ValueError, KeyError, IndexError, TypeError, ArithmeticError) as exc:
             result.update(status="input_error", error=f"{type(exc).__name__}: {exc}")
         else:
@@ -156,6 +190,8 @@ class Pipeline:
             result.update(selection=selection, features=features, selected_now=selected,
                           ever_selected=result["ever_selected"] or selected)
             if selected:
+                if image_sha is not None:
+                    result["lightcurve_png_sha256"] = image_sha
                 await self._call(result, messages)
             else:
                 invalid = selection.get("reasons") == ["invalid_photometry"]
@@ -177,7 +213,7 @@ class Pipeline:
         if other is not None:
             result = await asyncio.shield(other)
             return (_cached(result) if result["status"] in {"classified", "not_selected", "insufficient_data"}
-                    else dict(result))
+                    else {**result, "api_elapsed_seconds": None})
         cached = self._state.cached(key)
         if cached is not None:
             return _cached(cached)

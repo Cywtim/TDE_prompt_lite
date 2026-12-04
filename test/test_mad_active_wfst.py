@@ -22,7 +22,7 @@ def test_wfst_last_observed_night(source, night, rising, rule, band, tail_flux):
         assert result["reasons"] == ["tail_not_significantly_elevated"]
         return
 
-    trigger, = result["triggers"]
+    trigger, = [t for t in result["triggers"] if t["rule"] != "mad_cross_band"]
     assert (trigger["rule"], trigger["bands"]) == (rule, [band])
     evidence = trigger["evidence"][band]
     samples = evidence["samples"][-2:]
@@ -50,31 +50,40 @@ def test_default_selection_on_additional_sources(source, night, band, expected):
     if band is None:
         assert result["reasons"] == [expected]
     else:
-        trigger, = result["triggers"]
+        trigger, = [t for t in result["triggers"] if t["rule"] != "mad_cross_band"]
         assert (trigger["rule"], trigger["bands"]) == (expected, [band])
 
 
-@pytest.mark.parametrize("source, night, band, missing, expected, passes_40", [
-    ("SN_2025cek", 61224, "g", 42, "mad_two_elevated_nights", False),
-    ("AT_2023zyp", 61185, "u", 62, "recent_two_nights_above_reference", False),
-    ("SN_2018muz", 61262, "g", 87, "recent_two_nights_above_reference", False),
-    ("SN_2023yfh", 61076, "g", 97, "recent_two_nights_above_reference", False),
-    ("AT_2024sgk", 61282, "g", 30, "mad_two_elevated_nights", True),
-    ("TDE_2026dmt", 61114, "g", 35, "recent_two_nights_above_reference", True),
-    ("SN_2023uwh", 61107, "g", 130, "gap_limit_exceeded", False),
-    ("SN_2023tyz", 61286, "r", 320, "gap_limit_exceeded", False),
-    ("SN_2024npp", 60497, "r", 8, "tail_not_significantly_elevated", False),
-    ("TDE_2024aepd", 61270, "r", 12, "tail_not_significantly_elevated", False),
+@pytest.mark.parametrize("source, night, band, missing, expected", [
+    ("SN_2025cek", 61224, "g", 42, "mad_two_elevated_nights"),
+    ("AT_2023zyp", 61185, "u", 62, "recent_two_nights_above_reference"),
+    ("SN_2018muz", 61262, "g", 87, "recent_two_nights_above_reference"),
+    ("SN_2023yfh", 61076, "g", 97, "recent_two_nights_above_reference"),
+    ("AT_2024sgk", 61282, "g", 30, "mad_two_elevated_nights"),
+    ("TDE_2026dmt", 61114, "g", 35, "recent_two_nights_above_reference"),
+    ("SN_2023uwh", 61107, "g", 130, "recent_two_nights_above_reference"),
+    ("SN_2023tyz", 61286, "r", 320, "recent_two_nights_above_reference"),
+    ("SN_2024npp", 60497, "r", None, "mad_cross_band"),
+    ("TDE_2024aepd", 61270, "r", 12, "tail_not_significantly_elevated"),
 ])
-def test_100_night_limit_on_wfst_sources(source, night, band, missing, expected, passes_40):
+def test_default_event_window_on_wfst_sources(source, night, band, missing, expected):
     curve = from_wfst_csv(Path(__file__).with_name(f"{source}.csv"))
     assert curve.night_id.max() == night
-    assert select_curve(curve, night, Config(max_missing_nights=40))["selected_now"] is passes_40
     result = select_curve(curve, night, Config())
-    if expected in {"gap_limit_exceeded", "tail_not_significantly_elevated"}:
+    if expected == "mad_cross_band":
+        trigger, = result["triggers"]
+        assert trigger["rule"] == expected
+        assert trigger["current_bands"] == ["r"]
+        assert trigger["support_bands"] == ["g"]
+        assert trigger["cross_band_gap_days"] == pytest.approx(9, abs=0.5)
+        assert trigger["evidence"]["r"]["significance_sigma"][0] == pytest.approx(5.21, abs=.01)
+        earlier = select_curve(curve, 60488, Config())
+        assert any(t["rule"] == "mad_two_elevated_nights" and t["bands"] == ["g"]
+                   for t in earlier["triggers"])
+    elif expected == "tail_not_significantly_elevated":
         assert not result["selected_now"]
         assert result["reasons"] == [expected]
     else:
         assert result["selected_now"]
-        trigger, = result["triggers"]
+        trigger, = [t for t in result["triggers"] if t["rule"] != "mad_cross_band"]
         assert (trigger["rule"], trigger["bands"], trigger["missing_nights"]) == (expected, [band], missing)

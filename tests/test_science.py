@@ -120,18 +120,42 @@ class ActiveTailTests(unittest.TestCase):
             self.assertFalse(self.select(values)["selected_now"])
 
     def test_as_of_gap_and_updated_band(self):
-        rows = [row(0, 0), row(1, 0), row(80, 12), row(182, 8), row(183, 0)]
+        rows = [row(0, 0), row(1, 0), row(80, 12), row(581, 8), row(582, 0)]
         curve = from_wfst_sources("x", rows)
-        self.assertEqual(select_curve(curve, 182, Config())["reasons"], ["gap_limit_exceeded"])
-        self.assertTrue(select_curve(curve, 182, Config(max_missing_nights=101))["selected_now"])
+        self.assertEqual(select_curve(curve, 581, Config())["reasons"], ["event_span_exceeded"])
+        self.assertTrue(select_curve(curve, 581, Config(max_event_span_days=501))["selected_now"])
         curve.quality["updated_bands"] = ["r"]
-        self.assertFalse(select_curve(curve, 182, Config(max_missing_nights=101))["selected_now"])
+        self.assertFalse(select_curve(curve, 581, Config(max_event_span_days=501))["selected_now"])
 
-    def test_default_allows_exactly_100_missing_nights(self):
-        curve = from_wfst_sources("x", [row(0, 0), row(1, 0), row(80, 12), row(181, 8)])
-        trigger, = select_curve(curve, 181, Config())["triggers"]
-        self.assertEqual(trigger["missing_nights"], 100)
-        self.assertFalse(select_curve(curve, 181, Config(max_missing_nights=40))["selected_now"])
+    def test_default_allows_exactly_500_elapsed_days(self):
+        curve = from_wfst_sources("x", [row(0, 0), row(1, 0), row(80, 12), row(580, 8)])
+        trigger, = select_curve(curve, 580, Config())["triggers"]
+        self.assertEqual(trigger["span_days"], 500)
+        self.assertFalse(select_curve(curve, 580, Config(max_event_span_days=499.99))["selected_now"])
+
+    def test_cross_band_uses_latest_per_band_within_14_days(self):
+        rows = [row(1, 0), row(2, 0), row(3, 0), row(10, 12),
+                row(5, 100, "r"), row(24, 115, "r")]
+        gate = lambda data, day, cfg=Config(): select_curve(from_wfst_sources("x", data), day, cfg)
+        trigger, = gate(rows, 24)["triggers"]
+        self.assertEqual(trigger["current_bands"], ["r"])
+        self.assertEqual(trigger["support_bands"], ["g"])
+        self.assertEqual(trigger["cross_band_gap_days"], 14)
+        self.assertIn("reference_sample", trigger["evidence"]["r"])
+        self.assertIn("baseline_ujy", trigger["evidence"]["g"])
+        self.assertFalse(gate(rows, 24, Config(cross_band_max_days=13.9))["selected_now"])
+        self.assertFalse(gate(rows + [row(20, 0)], 24)["selected_now"])
+        self.assertFalse(gate(rows + [row(20, 0)], 23)["selected_now"])
+        self.assertFalse(gate(rows[2:], 24)["selected_now"])  # both sides only have single references
+
+    def test_cross_band_joint_window_includes_single_night_reference(self):
+        rows = [row(0, 100, "r"), row(495, 110, "r"), row(490, 0), row(491, 0),
+                row(492, 0), row(500, 10)]
+        def select(cfg):
+            return select_curve(from_wfst_sources("x", rows), 500, cfg)
+        trigger, = select(Config())["triggers"]
+        self.assertEqual(trigger["span_days"], 500)
+        self.assertFalse(select(Config(max_event_span_days=499))["selected_now"])
 
     def test_declining_tail_keeps_earlier_peak_in_features(self):
         curve = from_wfst_sources("x", [row(i, f) for i, f in enumerate([0, 0, 10, 20, 32, 22, 13, 9])])

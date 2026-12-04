@@ -1,7 +1,9 @@
 [selection]
 mode = "mad_active"
 activity_sigma = 3.0
-max_missing_nights = 100
+max_event_span_days = 500
+cross_band_max_days = 14
+# max_missing_nights applies only to legacy rising mode.
 night_timezone = "Asia/Shanghai"
 night_boundary_hour = 12
 color_gap_days = 1.0
@@ -9,14 +11,18 @@ color_gap_days = 1.0
 [model]
 base_url = "https://api.llm.ustc.edu.cn/v1"
 model = "qwen3.8-chat"
+# Set true for a vision-capable deployment after installing the plots extra.
+include_lightcurve_image = false
 # The project Qwen endpoint accepts chat_template_kwargs. Omit this line for generic endpoints.
 enable_thinking = false
-api_key_env = "PROMPT_LITE_API_KEY"
+# Fill only in the private deployment copy.
+api_keys = []
 temperature = 0.0
-max_output_tokens = 250
+max_output_tokens = 12000
 
 [batch]
-concurrency = 16
+concurrency = 25
+per_key_concurrency = 5
 cpu_workers = 1
 max_attempts = 3
 timeout_seconds = 90.0

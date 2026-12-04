@@ -4,11 +4,11 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "prompt-lite"
-version = "0.1.4"
-description = "Streaming text classification of WFST light curves"
+version = "0.1.14"
+description = "Streaming classification of WFST light curves"
 readme = "README.md"
-requires-python = ">=3.11"
-dependencies = ["numpy>=1.24", "httpx>=0.25,<1"]
+requires-python = ">=3.10"
+dependencies = ["numpy>=1.24", "httpx>=0.25,<1", "python-dotenv>=0.21", "tomli>=1.1; python_version < '3.11'"]
 
 [project.optional-dependencies]
 mongo = ["pymongo>=4.5,<5"]
@@ -22,7 +22,10 @@ prompt-lite = "prompt_lite.cli:main"
 where = ["src"]
 
 [tool.setuptools.package-data]
-prompt_lite = ["resources/*.txt", "resources/*.json", "resources/*.json.gz"]
+prompt_lite = [
+    "resources/*.txt", "resources/*.json", "resources/*.json.gz",
+    "resources/fewshot/*/analysis.md", "resources/fewshot/*/lightcurve.png",
+]
 
 [tool.pytest.ini_options]
 pythonpath = ["src"]

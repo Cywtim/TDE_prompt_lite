@@ -178,7 +178,7 @@ def extract_features(curve, as_of_night, selection, config):
             anchor = max(len(s.night) - 3, 0)
         else:
             anchor = int(np.searchsorted(s.night, anchors.get(band, first_trigger)))
-        baseline_stop = anchor if config.selection_mode == "mad_active" and band in anchors else anchor + 1
+        baseline_stop = max(0, len(s.night) - 2) if config.selection_mode == "mad_active" and band in anchors else anchor + 1
         events[band], histories[band], starts[band] = _band_features(s, anchor, baseline_stop)
     colors = {}
     for a, b in (("g", "r"), ("u", "g")):

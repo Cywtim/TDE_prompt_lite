@@ -2,7 +2,7 @@
 
 日期：2026-11-30。版本 0.1.0 已实现。安装、实际配置项及命令见 [使用说明](README.md) 和[服务器日批入口](examples/README.md)。本文同时记录设计依据、容量假设与后续验证计划。
 
-**现行配置（0.1.4）** 默认使用 `mad_active`，`max_missing_nights = 100`，包含恰好缺 100 夜的情况。下文的 40 夜及 43 晚窗口记录 0.1.0 的设计与算例。当前配置和运行规则见 [README](README.md#科学口径)。
+**现行配置（0.1.13）** 默认使用 `mad_active`，单波段或跨波段增亮均可触发。触发证据跨度最多 500 天，跨波段配对最多相隔 14 天。图文模式使用包内的 12 套 WFST few-shot 图文和入选源的内存光变图。下文的 40 夜及 43 晚窗口记录 0.1.0 的设计与算例。当前配置和运行规则见 [README](README.md#科学口径)。
 
 ## 1. 已确认约束与推荐方案
 
@@ -186,7 +186,7 @@ Gaia DR3 位置有参考历元，匹配应考虑历元与自行，缺少必要�
 
 核心位于 `src/prompt_lite/`。配置和输入契约在 `schemas.py`，WFST 读取、单位转换和上下文整理在 `adapters.py`，逐夜筛选在 `selection.py`，事件和历史特征在 `features.py`。提示词资源随 wheel 安装。`client.py`、`pipeline.py` 和 `state.py` 负责模型调用、流式编排和恢复。CLI 位于 `cli.py`。服务器运行示例、配置与离线基准位于 `examples/`。
 
-Python 3.11+，核心依赖 NumPy、HTTPX。可选 `mongo`、`plots` 和 `test` 分别用于 MongoDB、离线光变图和测试。生产结果按压缩 JSONL 输出。Parquet 输出、选择性重评和图片模型复判留待后续验证。
+Python 3.10+，核心依赖 NumPy、HTTPX 和 python-dotenv。Python 3.10 使用 tomli 读取配置。可选 `mongo`、`plots` 和 `test` 分别用于 MongoDB、离线光变图和测试。生产结果按压缩 JSONL 输出。Parquet 输出、选择性重评和图片模型复判留待后续验证。
 
 不修改 `sys.path`，不读取父目录 `.env`，不 import 原项目的 `config.py`。模型名、base URL、密钥环境变量、并发与资源参数由调用方显式提供。模板用包资源机制加载，任意工作目录均可运行。
 

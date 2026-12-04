@@ -1,6 +1,9 @@
 include DESIGN.md
+exclude config.toml
+global-exclude .env
+recursive-include src/prompt_lite/resources/fewshot analysis.md lightcurve.png
 recursive-include examples *.py *.toml *.md
 recursive-include tests *.py
 recursive-include test *.py *.csv *.md
 include test/mad_active_additional.png
-include test/mad_active_100_nights.png
+include test/mad_active_500_days.png

@@ -1,18 +1,21 @@
 """Public data contract and explicit, local configuration."""
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from math import isfinite
 from pathlib import Path
 import re
-import tomllib
 from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import numpy as np
+try:
+    import tomllib
+except ModuleNotFoundError:  # Python 3.10 on the WFST parser host
+    import tomli as tomllib
 
-PACKAGE_VERSION = "0.1.4"
-SCIENCE_VERSION = "wfst-2"
+PACKAGE_VERSION = "0.1.14"
+SCIENCE_VERSION = "wfst-3"
 
 
 @dataclass(frozen=True, slots=True)
@@ -45,8 +48,8 @@ class Config:
     model_revision: str = ""
     temperature: float = 0.0
     enable_thinking: bool | None = None
-    max_output_tokens: int = 250
-    concurrency: int = 16
+    max_output_tokens: int = 12000
+    concurrency: int = 25
     cpu_workers: int = 1
     timeout_seconds: float = 90.0
     max_attempts: int = 3
@@ -54,14 +57,26 @@ class Config:
     tpm: int | None = None
     state_path: str | None = None
     activity_sigma: float = 3.0
+    max_event_span_days: float = 500.0
+    cross_band_max_days: float = 14.0
+    include_lightcurve_image: bool = False
+    env_file: str | None = None
+    per_key_concurrency: int = 5
+    api_keys: tuple[str, ...] = field(default=(), repr=False)
 
     def __post_init__(self):
+        if not isinstance(self.api_keys, (list, tuple)) or any(
+            not isinstance(key, str) or not key.strip() or any(c.isspace() for c in key.strip())
+            for key in self.api_keys
+        ):
+            raise ValueError("model.api_keys must be an array of nonempty API keys")
+        object.__setattr__(self, "api_keys", tuple(dict.fromkeys(key.strip() for key in self.api_keys)))
         if self.selection_mode not in ("mad_active", "rising", "all_updated"):
             raise ValueError("selection_mode must be mad_active, rising or all_updated")
         if (type(self.activity_sigma) not in (float, int) or not isfinite(self.activity_sigma)
                 or self.activity_sigma <= 0):
             raise ValueError("activity_sigma must be finite and positive")
-        for key in ("concurrency", "cpu_workers", "max_attempts", "max_output_tokens", "rpm", "tpm"):
+        for key in ("concurrency", "per_key_concurrency", "cpu_workers", "max_attempts", "max_output_tokens", "rpm", "tpm"):
             v = getattr(self, key)
             if v is None and key in ("rpm", "tpm"):
                 continue
@@ -75,7 +90,7 @@ class Config:
             ZoneInfo(self.night_timezone)
         except (ZoneInfoNotFoundError, ValueError, TypeError) as exc:
             raise ValueError("night_timezone must name an installed IANA time zone") from exc
-        for key in ("color_gap_days", "timeout_seconds", "temperature"):
+        for key in ("max_event_span_days", "cross_band_max_days", "color_gap_days", "timeout_seconds", "temperature"):
             v = getattr(self, key)
             if type(v) not in (float, int) or not isfinite(v) or v < 0:
                 raise ValueError(f"{key} must be a finite nonnegative number")
@@ -83,6 +98,8 @@ class Config:
             raise ValueError("timeout_seconds must be positive")
         if self.enable_thinking is not None and type(self.enable_thinking) is not bool:
             raise ValueError("enable_thinking must be a boolean")
+        if type(self.include_lightcurve_image) is not bool:
+            raise ValueError("include_lightcurve_image must be a boolean")
         if not isinstance(self.model, str) or not self.model.strip():
             raise ValueError("model name is required")
         if not isinstance(self.api_key_env, str) or not re.fullmatch(r"[a-zA-Z_][a-zA-Z0-9_]*", self.api_key_env):
@@ -94,7 +111,7 @@ class Config:
 
     def science_signature(self) -> dict:
         return {key: getattr(self, key) for key in (
-            "selection_mode", "activity_sigma", "max_missing_nights", "night_timezone",
+            "selection_mode", "max_event_span_days", "cross_band_max_days", "activity_sigma", "max_missing_nights", "night_timezone",
             "night_boundary_hour", "color_gap_days",
         )}
 
@@ -104,10 +121,10 @@ class Config:
         with path.open("rb") as reader:
             sections = tomllib.load(reader)
         keys = {
-            "selection": {"mode", "activity_sigma", "max_missing_nights", "night_timezone", "night_boundary_hour", "color_gap_days"},
-            "model": {"base_url", "model", "api_key_env", "model_revision", "temperature",
-                      "enable_thinking", "max_output_tokens"},
-            "batch": {"concurrency", "cpu_workers", "timeout_seconds", "max_attempts", "rpm", "tpm", "state_path"},
+            "selection": {"mode", "max_event_span_days", "cross_band_max_days", "activity_sigma", "max_missing_nights", "night_timezone", "night_boundary_hour", "color_gap_days"},
+            "model": {"base_url", "model", "api_keys", "api_key_env", "env_file", "model_revision", "temperature",
+                      "enable_thinking", "max_output_tokens", "include_lightcurve_image"},
+            "batch": {"concurrency", "per_key_concurrency", "cpu_workers", "timeout_seconds", "max_attempts", "rpm", "tpm", "state_path"},
         }
         unknown = set(sections) - (set(keys) | {"server"})
         if unknown:
@@ -120,6 +137,8 @@ class Config:
             options.update(values)
         if "mode" in options:
             options["selection_mode"] = options.pop("mode")
+        if "env_file" in options:
+            options["env_file"] = str((path.resolve().parent / options["env_file"]).resolve())
         state = options.get("state_path")
         if state and state != ":memory:":
             options["state_path"] = str((path.resolve().parent / state).resolve())

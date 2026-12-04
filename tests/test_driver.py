@@ -147,8 +147,8 @@ def test_online_driver_publishes_cached_candidate_on_replay(tmp_path, monkeypatc
     calls = []
     def respond(request):
         calls.append(request.url)
-        answer = {"label": "Unsure", "unsure_preference": "TDE", "reason_codes": ["RISING"],
-                  "evidence_summary": "Rise observed.", "missing_evidence": ["decline"]}
+        answer = {"classification": {"label": "Unsure", "unsure_preference": "TDE"},
+                  "reasoning": {"primary_signal": "Rise observed."}}
         return httpx.Response(200, json={"choices": [{"message": {"content": json.dumps(answer)}}]})
     monkeypatch.setattr(driver, "Pipeline", lambda cfg: Pipeline(cfg, transport=httpx.MockTransport(respond)))
     args = driver.parse_args(["--config", str(config), "--as-of-night", "61002", "--out",

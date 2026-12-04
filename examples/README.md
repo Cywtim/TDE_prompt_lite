@@ -6,10 +6,10 @@
 python -m venv .venv
 . .venv/bin/activate
 python -m pip install .
-cp examples/config.example.toml ./config.toml
+cp -n examples/config.example.toml ./config.toml
 ```
 
-在配置中填写实际的模型接口和密钥环境变量名称。配置示例使用以北京时间中午划分的观测夜，`--as-of-night` 传整数 MJD 夜编号。生产接入时需与台站约定一致。日批以已经结束的一晚为单位，每个数据分区和输出目录安排一个运行进程。默认测光类型是 `unknown`，确认口径后可加 `--photometry-kind difference` 或 `total`。
+在配置中填写实际的模型接口，并在 [model] 的 api_keys 数组填写密钥。配置示例使用以北京时间中午划分的观测夜，`--as-of-night` 传整数 MJD 夜编号。生产接入时需与台站约定一致。日批以已经结束的一晚为单位，每个数据分区和输出目录安排一个运行进程。默认测光类型是 `unknown`，确认口径后可加 `--photometry-kind difference` 或 `total`。
 
 ## 离线演练
 
@@ -39,7 +39,7 @@ python examples/run_wfst_daily.py --config config.toml --as-of-night 61002 \
   --ids updated_ids.txt --out results/61002 --batch-size 256
 ```
 
-连接串取自环境变量 `WFST_MONGO_URI`，模型密钥取自配置指定的环境变量。脚本只读数据库。按本工作区 WFSTFetch 的新库默认值查 `Amap.Skymap`；旧库可指定 `--map-db Task --map-collection ALLmap`。例如 NSIDE=64、ipix=23 对应 `Tract.N64T00023`。完整文档模式读入所有更新源的光变，随后在本地筛选；只投影测光和所需上下文字段。运行时需在已存在索引的 `objectID` 上查询。丢失映射或测光文档会为该源记录 `input_error`。
+连接串取自环境变量 `WFST_MONGO_URI`，模型密钥取自私有配置。脚本只读数据库。按本工作区 WFSTFetch 的新库默认值查 `Amap.Skymap`；旧库可指定 `--map-db Task --map-collection ALLmap`。例如 NSIDE=64、ipix=23 对应 `Tract.N64T00023`。完整文档模式读入所有更新源的光变，随后在本地筛选；只投影测光和所需上下文字段。运行时需在已存在索引的 `objectID` 上查询。丢失映射或测光文档会为该源记录 `input_error`。
 
 ## 用每日新增点驱动
 

@@ -10,11 +10,10 @@ from pathlib import Path
 import sys
 
 from .adapters import from_wfst_csv
-from .features import extract_features
-from .pipeline import Pipeline
-from .prompt import build_messages, PROMPT_VERSION, system_hash
+from .pipeline import Pipeline, prepare_request
+from .plotting import lightcurve_png
+from .prompt import PROMPT_VERSION, system_hash
 from .schemas import Config
-from .selection import select_curve
 
 
 def _export(curve, night, record, md, png):
@@ -22,31 +21,17 @@ def _export(curve, night, record, md, png):
         payload = json.dumps(record, indent=2, ensure_ascii=False, allow_nan=False)
         md.write_text(f"# WFST light-curve review\n\n```json\n{payload}\n```\n", encoding="utf-8")
     if png:
-        import matplotlib
-        matplotlib.use("Agg")
-        import matplotlib.pyplot as plt
-
-        fig, ax = plt.subplots(figsize=(8, 4), layout="constrained")
-        for band, color in (("u", "tab:purple"), ("g", "tab:green"), ("r", "tab:red")):
-            use = (curve.band == band) & (curve.night_id <= night)
-            if use.any():
-                ax.errorbar(curve.time_mjd[use], curve.flux_ujy[use], curve.flux_err_ujy[use],
-                            fmt=".", color=color, alpha=.8, capsize=1, label=band)
-        if ax.get_legend_handles_labels()[0]:
-            ax.legend()
-        ax.set(xlabel="MJD", ylabel="PSF flux (µJy)", title="Observed photometry through reference night")
-        fig.savefig(png, dpi=160, format="png")
-        plt.close(fig)
+        png.write_bytes(lightcurve_png(curve, night))
 
 
 def _run(args):
     if args.command == "reference":
-        archive = files("prompt_lite").joinpath("resources/reference_v2_md_C0626.json.gz")
+        archive = files(__package__).joinpath("resources/reference_v2_md_C0626.json.gz")
         sys.stdout.buffer.write(gzip.decompress(archive.read_bytes()))
         return 0
     cfg = Config.from_toml(args.config) if args.config else Config()
     curve = from_wfst_csv(args.csv, object_id=args.object_id, config=cfg,
-                          photometry_kind=args.photometry_kind)
+                          photometry_kind=args.photometry_kind, flux_unit=args.flux_unit)
     if args.as_of_night is None:
         if not len(curve.night_id):
             raise ValueError("no valid observations; supply --as-of-night to inspect the quality summary")
@@ -59,13 +44,14 @@ def _run(args):
                 return await pipeline.classify_one(curve, as_of_night=night)
         record = asyncio.run(classify())
     else:
-        selection = select_curve(curve, night, cfg)
+        selection, features, messages, image_sha = prepare_request(curve, night, cfg)
         record = {"object_id": curve.object_id, "as_of_night": night,
                   "quality": curve.quality, "selection": selection,
                   "status": "selected" if selection["selected_now"] else "not_selected"}
         if selection["selected_now"]:
-            features = extract_features(curve, night, selection, cfg)
-            messages = build_messages(features, selection, curve.context, object_id=curve.object_id)
+            if image_sha is not None:
+                record["lightcurve_png_sha256"] = image_sha
+                messages[-1]["content"] = [part for part in messages[-1]["content"] if part["type"] == "text"]
             record.update(features=features, messages=messages, prompt_version=PROMPT_VERSION,
                           prompt_hash=system_hash(messages[0]["content"]))
         _export(curve, night, record, args.markdown, args.png)
@@ -84,8 +70,10 @@ def main(argv=None):
         cmd.add_argument("--as-of-night", type=int, help="integer observing-night MJD; default: last valid night in CSV")
         cmd.add_argument("--config", type=Path)
         cmd.add_argument("--photometry-kind", choices=["unknown", "total", "difference"], default="unknown")
+        cmd.add_argument("--flux-unit", choices=["mJy", "uJy"], default="mJy",
+                         help="unit shared by psf_flux and psf_flux_err (default: mJy)")
         if name == "inspect":
-            cmd.add_argument("--markdown", type=Path, help="save a review record with the exact constructed prompt")
+            cmd.add_argument("--markdown", type=Path, help="save the prompt text and optional image digest")
             cmd.add_argument("--png", type=Path, help="optional observed light-curve plot; requires the plots extra")
     sub.add_parser("reference", help="print the frozen v2 MD-only reference request for case C0626")
     args = parser.parse_args(argv)

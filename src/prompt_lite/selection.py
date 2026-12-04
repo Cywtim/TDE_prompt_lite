@@ -79,38 +79,57 @@ def quiet_reference(s, stop):
     return level, scatter, level_error
 
 
-def _active_tail(band, series, config):
-    """Test the two latest independent nights against earlier same-band photometry."""
+def _activity_evidence(series, count, config):
+    """Evaluate the latest one or two nights in the band's own flux system."""
     n = len(series.night)
-    if n < 3:
+    if n < count + 1:
         return None, "insufficient_nights"
+    # Reserve the same two-night tail for both rules so a bright penultimate
+    # night cannot raise the baseline used to evaluate the newest point.
     baseline = quiet_reference(series, n - 2)
+    start = n - count
     if baseline is None:
-        # Short or steadily rising history may have no supported quiet pair.
-        # Compare both tail nights to a nearby third night, with its uncertainty.
-        first = n - 3
+        first = max(0, n - 3)
         level, scatter, level_error = float(series.flux[first]), 0.0, float(series.error[first])
-        rule = "recent_two_nights_above_reference"
         reference = {"reference_sample": series.sample(first)}
     else:
-        first = n - 2
+        first = start
         level, scatter, level_error = baseline
-        rule = "mad_two_elevated_nights"
         reference = {"baseline_ujy": level, "baseline_scatter_ujy": scatter,
                      "baseline_error_ujy": level_error, "history_nights": n - 2}
-    span = int(series.night[-1]) - int(series.night[first]) + 1
-    missing = span - (n - first)
-    if missing > config.max_missing_nights:
-        return None, "gap_limit_exceeded"
-    noise = np.hypot(series.error[-2:], np.hypot(scatter, level_error))
-    excess = series.flux[-2:] - level
-    if not np.all(excess >= config.activity_sigma * noise):
+    if series.mjd[-1] - series.mjd[first] > config.max_event_span_days:
+        return None, "event_span_exceeded"
+    noise = np.hypot(series.error[start:], np.hypot(scatter, level_error))
+    excess = series.flux[start:] - level
+    significance = excess / noise
+    if not np.all(significance >= config.activity_sigma):
         return None, "tail_not_significantly_elevated"
-    evidence = {**reference, "samples": [series.sample(i) for i in range(first, n)],
-                "excess_ujy": excess.tolist(), "combined_error_ujy": noise.tolist(),
-                "threshold_sigma": config.activity_sigma}
-    return {"rule": rule, "bands": [band], "evidence": {band: evidence},
-            "span_nights": span, "missing_nights": missing}, None
+    samples = [series.sample(i) for i in range(start, n)]
+    if baseline is None:
+        samples.insert(0, reference["reference_sample"])
+    return {**reference, "samples": samples, "excess_ujy": excess.tolist(),
+            "combined_error_ujy": noise.tolist(), "significance_sigma": significance.tolist(),
+            "threshold_sigma": config.activity_sigma}, None
+
+
+def _cross_band_triggers(bands, current, config):
+    evidence = {}
+    for band, series in bands.items():
+        info, _ = _activity_evidence(series, 1, config)
+        if info is not None:
+            evidence[band] = info
+    for pair in combinations(evidence, 2):
+        active = [b for b in pair if b in current]
+        if not active or all("reference_sample" in evidence[b] for b in pair):
+            continue
+        times = [evidence[b]["samples"][-1]["mjd"] for b in pair]
+        separation = abs(times[1] - times[0])
+        span = max(times) - min(evidence[b]["samples"][0]["mjd"] for b in pair)
+        if separation <= config.cross_band_max_days and span <= config.max_event_span_days:
+            yield {"rule": "mad_cross_band", "bands": list(pair), "current_bands": active,
+                   "support_bands": [b for b in pair if b not in active],
+                   "cross_band_gap_days": separation, "span_days": span,
+                   "evidence": {b: evidence[b] for b in pair}}
 
 
 def select_curve(curve, as_of_night: int, config):
@@ -128,11 +147,18 @@ def select_curve(curve, as_of_night: int, config):
     if config.selection_mode == "mad_active":
         reasons = set()
         for band in sorted(current):
-            trigger, reason = _active_tail(band, bands[band], config)
-            if trigger is None:
+            info, reason = _activity_evidence(bands[band], 2, config)
+            if info is None:
                 reasons.add(reason)
-            else:
-                result["triggers"].append(trigger)
+                continue
+            samples = info["samples"]
+            span = samples[-1]["night"] - samples[0]["night"] + 1
+            rule = "recent_two_nights_above_reference" if "reference_sample" in info else "mad_two_elevated_nights"
+            result["triggers"].append({"rule": rule, "bands": [band], "evidence": {band: info},
+                                       "span_days": samples[-1]["mjd"] - samples[0]["mjd"],
+                                       "span_nights": span, "missing_nights": span - len(samples)})
+        if len(bands) > 1:
+            result["triggers"].extend(_cross_band_triggers(bands, current, config))
         result["selected_now"] = bool(result["triggers"])
         if not result["selected_now"]:
             result["reasons"] = sorted(reasons)

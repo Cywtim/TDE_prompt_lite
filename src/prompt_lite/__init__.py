@@ -1,4 +1,4 @@
-"""Classify WFST photometry with a text-only model."""
+"""Classify WFST photometry with optional light-curve image input."""
 from .schemas import Config, LightCurve, PACKAGE_VERSION as __version__
 from .adapters import from_wfst_sources, from_wfst_csv
 from .features import extract_features

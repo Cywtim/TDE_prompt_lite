@@ -1,4 +1,4 @@
-"""Read WFST photometry in mJy; normalized arrays are chronological, in µJy."""
+"""Read WFST photometry into chronological arrays in µJy."""
 from __future__ import annotations
 
 import csv
@@ -60,6 +60,10 @@ def _catalog(context, catalog, ra, dec):
     for entry in raw:
         if isinstance(entry, Mapping):
             sep = _number(entry.get("sep_arcsec"))
+            if sep is None and catalog == "gaia":
+                angular_sep = _number(entry.get("angular_separation"))
+                if angular_sep is not None and angular_sep >= 0:
+                    sep = angular_sep
             if sep is None:
                 sep = _sep(ra, dec, _number(entry.get("ra")), _number(entry.get("dec")))
             candidates.append((sep, entry))
@@ -123,8 +127,11 @@ def _is_upper_limit(row):
 
 
 def from_wfst_sources(object_id, sources, *, context=None, source_revision=None, config=None,
-                      photometry_kind="unknown"):
-    """Adapt a single object from Tract.sources or an iterable of WFST exposure records."""
+                      photometry_kind="unknown", flux_unit="mJy"):
+    """Adapt a candidate's sources mapping or exposure rows. Flux and error share one unit."""
+    if flux_unit not in ("mJy", "uJy", "µJy", "μJy"):
+        raise ValueError("flux_unit must be mJy or uJy")
+    scale = 1000.0 if flux_unit == "mJy" else 1.0
     if not isinstance(object_id, (Integral, str)) or isinstance(object_id, bool) or not str(object_id).strip():
         raise ValueError("object_id must be a nonempty exact string or integer")
     if photometry_kind not in {"difference", "total", "unknown"}:
@@ -155,10 +162,10 @@ def from_wfst_sources(object_id, sources, *, context=None, source_revision=None,
         if _is_upper_limit(row):
             reject("upper_limit", ref)
             continue
-        if mjd is None or flux is None or not math.isfinite(flux * 1000):
+        if mjd is None or flux is None or not math.isfinite(flux * scale):
             reject("invalid_mjd_or_flux", ref)
             continue
-        if err is None or err <= 0 or not math.isfinite(err * 1000):
+        if err is None or err <= 0 or not math.isfinite(err * scale):
             reject("invalid_error", ref)
             continue
         if band not in {"u", "g", "r"}:
@@ -175,7 +182,7 @@ def from_wfst_sources(object_id, sources, *, context=None, source_revision=None,
         except (TypeError, ValueError, OverflowError, OSError):
             reject("invalid_night", ref)
             continue
-        datum = (mjd, band, flux * 1000, err * 1000, night)
+        datum = (mjd, band, flux * scale, err * scale, night)
         visit = row.get("visitID")
         detector = row.get("detectorID")
         if detector is None or detector == "":

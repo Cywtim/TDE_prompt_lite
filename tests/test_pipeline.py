@@ -1,8 +1,12 @@
 import asyncio
+import base64
 from dataclasses import replace
+import hashlib
 import json
+import sqlite3
 
 import httpx
+import pytest
 
 from prompt_lite import Config, Pipeline, from_wfst_sources
 
@@ -17,8 +21,8 @@ def curve(name, values):
 
 def chat_result(label="Unsure", preference="TDE"):
     return {"id": "mock-id", "choices": [{"message": {"content": json.dumps({
-        "label": label, "unsure_preference": preference, "reason_codes": ["RISING"],
-        "missing_evidence": ["decline"], "evidence_summary": "Only the rise is covered.",
+        "classification": {"label": label, "unsure_preference": preference},
+        "reasoning": {"primary_signal": "Only the rise is covered."}, "quality": {"flags": []},
     })}}], "usage": {"total_tokens": 123}}
 
 
@@ -44,11 +48,14 @@ def test_gate_cache_concurrency_and_resume(tmp_path):
             assert fresh["request_id"] == "req-1" and fresh["usage"]["total_tokens"] == 123
             assert fresh["user_prompt"] == requests[0]["messages"][-1]["content"]
             assert fresh["raw_response"] == chat_result()
+            assert fresh["api_elapsed_seconds"] > 0
+            assert all(row["api_elapsed_seconds"] is None for row in rows if row is not fresh)
             rejected = next(row for row in rows if row["status"] == "not_selected")
             assert rejected["label"] is rejected["tde_candidate"] is None
         async with Pipeline(cfg, transport=httpx.MockTransport(service)) as resumed:
             row = await resumed.classify_one(selected, as_of_night=60002)
             assert row["status"] == "cached" and len(requests) == 1
+            assert row["api_elapsed_seconds"] is None
             older = await resumed.classify_one(selected, as_of_night=60001)
             assert older["previous_result"] is None and not older["ever_selected"]
             later = curve("SECRET_OBJECT", [0.03, 0.04, 0.06, 0.03])
@@ -109,8 +116,101 @@ def test_unauthorized_key_stops_repeated_provider_calls(monkeypatch):
             first = await pipe.classify_one(source, as_of_night=60002)
             skipped = await pipe.classify_one(source, as_of_night=60002)
             assert first["attempts"] == 1 and first["status"] == "api_error"
+            assert first["api_elapsed_seconds"] > 0 and skipped["api_elapsed_seconds"] is None
             assert skipped["attempts"] == 0 and skipped["status"] == "api_error" and len(calls) == 1
             monkeypatch.setenv("PROMPT_LITE_MOCK_KEY", "replacement-offline-test-value")
             ok = await pipe.classify_one(source, as_of_night=60002)
             assert ok["status"] == "classified" and len(calls) == 2
     asyncio.run(run())
+
+
+def test_candidate_image_sent_only_after_selection_and_kept_out_of_journal(tmp_path, monkeypatch):
+    pytest.importorskip("matplotlib")
+    from prompt_lite.plotting import lightcurve_png
+
+    candidate = {"objectID": "LOCAL_SOURCE", "sources": {}}
+    for band in ("u", "g", "r"):
+        for day, flux in enumerate((0, 20, 35, 90000)):
+            candidate["sources"][f"{band}{day}"] = {
+                "mjd": 60000.5 + day, "band": band, "psf_flux": flux, "psf_flux_err": 1}
+    source = from_wfst_sources(candidate["objectID"], candidate["sources"], flux_unit="uJy")
+    cutoff = 60002
+    past = [row for row in candidate["sources"].values() if row["mjd"] < 60003]
+    expected = lightcurve_png(from_wfst_sources("same", past, flux_unit="uJy"), cutoff)
+    assert source.flux_ujy.max() == 90000 and source.flux_err_ujy.max() == 1
+    db = tmp_path / "state.db"
+    config_file = tmp_path / "config.toml"
+    config_file.write_text('[model]\nbase_url="https://mock.invalid/v1"\ninclude_lightcurve_image=true\n'
+                           '[batch]\nstate_path="state.db"\ntpm=2000000\n')
+    config = Config.from_toml(config_file)
+    calls = []
+    rendered = []
+    def render(curve, night):
+        rendered.append((curve.object_id, night))
+        return lightcurve_png(curve, night)
+    monkeypatch.setattr("prompt_lite.pipeline.lightcurve_png", render)
+
+    def service(request):
+        parts = json.loads(request.content)["messages"][-1]["content"]
+        calls.append(parts)
+        if isinstance(parts, list):
+            assert sum(part["type"] == "image_url" for part in parts) == 13
+            url = parts[-2]["image_url"]["url"]
+            assert url.startswith("data:image/png;base64,")
+            png = base64.b64decode(url.split(",", 1)[1], validate=True)
+            assert png.startswith(b"\x89PNG\r\n\x1a\n") and png == expected
+        return httpx.Response(200, json=chat_result())
+
+    async def run():
+        transport = httpx.MockTransport(service)
+        async with Pipeline(replace(config, include_lightcurve_image=False), transport) as pipe:
+            assert (await pipe.classify_one(source, as_of_night=cutoff))["status"] == "classified"
+        async with Pipeline(config, transport) as pipe:
+            flat = curve("flat", [0.03, 0.03, 0.03])
+            assert (await pipe.classify_one(flat, as_of_night=cutoff))["status"] == "not_selected"
+            result = await pipe.classify_one(source, as_of_night=cutoff)
+            assert result["status"] == "classified"
+            assert result["lightcurve_png_sha256"] == hashlib.sha256(expected).hexdigest()
+            assert calls[0].endswith(result["user_prompt"]) and result["user_prompt"] == calls[1][-1]["text"]
+            assert "90000" not in result["user_prompt"]
+            assert (await pipe.classify_one(source, as_of_night=cutoff))["status"] == "cached"
+    asyncio.run(run())
+    assert len(calls) == 2 and rendered == [("LOCAL_SOURCE", cutoff)]
+    with sqlite3.connect(db) as conn:
+        assert all("data:image" not in doc for doc, in conn.execute("SELECT document FROM results"))
+    assert not list(tmp_path.rglob("*.png"))
+
+
+def test_wfst_callback_v2_vote_and_parse_error_logging(tmp_path, monkeypatch):
+    from prompt_lite import wfst_callback
+
+    cfg = Config(base_url="https://mock.invalid/v1", api_keys=("mock",), include_lightcurve_image=True)
+    candidate = {"objectID": "74167206543905", "reference": {"gaia": [{"angular_separation": .371}]},
+                 "photometries": {"g": {"mjd": [60000.5, 60001.5, 60002.5],
+                                        "psf_flux": [.03, .04, .06], "psf_flux_err": [.001]*3}}}
+    answers = iter(['```json\n{"classification":{"label":"TDE","score":0.81}}\n```', "bad JSON"])
+    def respond(request):
+        payload = json.loads(request.content)
+        assert payload["max_tokens"] == 12000
+        report = payload["messages"][1]["content"][-1]["text"]
+        assert "| Gaia Sep | 0.371 arcsec |" in report
+        return httpx.Response(200, json={"choices": [{"message": {"content": None,
+                                           "reasoning_content": next(answers)}}]})
+
+    loop = asyncio.new_event_loop()
+    try:
+        pipe = Pipeline(cfg, httpx.MockTransport(respond))
+        loop.run_until_complete(pipe.__aenter__())
+        monkeypatch.setattr(wfst_callback, "_lite_worker", lambda *args: (loop, pipe))
+        logs = []
+        try:
+            ok = wfst_callback.process_candidate(candidate, logs.append, project_root=tmp_path, prefix="test")
+            candidate["objectID"] = "second"
+            bad = wfst_callback.process_candidate(candidate, logs.append, project_root=tmp_path, prefix="test")
+        finally:
+            loop.run_until_complete(pipe.__aexit__(None, None, None))
+    finally:
+        loop.close()
+    assert ok["status"] == "classified" and ok["vote"] and ok["api_elapsed_seconds"] is not None
+    assert bad["status"] == "parse_error" and not bad["vote"] and bad["llm_raw_response"] == "bad JSON"
+    assert [json.loads(log.split(" result ", 1)[1]) for log in logs] == [ok, bad]

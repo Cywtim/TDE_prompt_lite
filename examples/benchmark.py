@@ -26,8 +26,8 @@ async def benchmark(args):
         calls += 1
         if args.latency_ms:
             await asyncio.sleep(args.latency_ms / 1000)
-        reply = {"label": "Unsure", "unsure_preference": None, "reason_codes": [],
-                 "evidence_summary": "Synthetic throughput test.", "missing_evidence": ["decline"]}
+        reply = {"classification": {"label": "Unsure", "unsure_preference": None},
+                 "reasoning": {"primary_signal": "Synthetic throughput test."}}
         return httpx.Response(200, json={"choices": [{"message": {"content": json.dumps(reply)}}]})
 
     with tempfile.TemporaryDirectory() as tmp:

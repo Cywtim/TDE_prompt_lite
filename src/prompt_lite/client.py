@@ -4,7 +4,6 @@ from __future__ import annotations
 import asyncio
 import json
 import math
-import os
 import random
 import time
 from collections import deque
@@ -12,6 +11,7 @@ from email.utils import parsedate_to_datetime
 
 import httpx
 
+from .credentials import CredentialPool, CredentialUnavailable
 from .schemas import Config
 
 
@@ -20,6 +20,17 @@ class APIError(Exception):
         super().__init__(message)
         self.attempts = attempts
         self.request_id = request_id
+
+
+def response_text(body):
+    """Use the v2 gateway fallback when message.content is empty."""
+    message = body["choices"][0]["message"]
+    if not isinstance(message, dict):
+        raise TypeError("expected a chat message object")
+    content = message.get("content") or message.get("reasoning_content") or ""
+    if not isinstance(content, str):
+        raise TypeError("expected chat response text")
+    return content
 
 
 class BadResponse(APIError):
@@ -60,11 +71,14 @@ class RequestBudget:
 
     def transient_failure(self, retry_after: float, attempt: int):
         self.failures += 1
-        jitter = random.uniform(0.5, 1.0) * 2 ** min(attempt - 1, 5)
-        delay = max(jitter, retry_after)
+        delay = max(_backoff(attempt), retry_after)
         if retry_after or self.failures >= 5:
             self.cooldown_until = max(self.cooldown_until, time.monotonic() + delay)
         return delay
+
+
+def _backoff(attempt: int) -> float:
+    return random.uniform(0.5, 1.0) * 2 ** min(attempt - 1, 5)
 
 
 def _retry_after(value: str | None) -> float:
@@ -85,7 +99,7 @@ class ModelClient:
     def __init__(self, config: Config, transport: httpx.AsyncBaseTransport | None):
         self.config = config
         self.mock = isinstance(transport, httpx.MockTransport)
-        self._denied_key = None
+        self.credentials = CredentialPool(config)
         self.budget = RequestBudget(config.rpm, config.tpm)
         self.slots = asyncio.Semaphore(config.concurrency)
         self.http = httpx.AsyncClient(
@@ -98,52 +112,65 @@ class ModelClient:
     async def close(self):
         await self.http.aclose()
 
-    async def complete(self, payload: dict) -> tuple[dict, int, str | None]:
+    async def _post(self, headers, payload, attempt_seconds):
+        started = time.perf_counter()
+        try:
+            return await self.http.post("chat/completions", headers=headers, json=payload)
+        finally:
+            if attempt_seconds is not None:
+                attempt_seconds.append(time.perf_counter() - started)
+
+    async def complete(self, payload: dict, *, attempt_seconds: list[float] | None = None) -> tuple[dict, int, str | None]:
         if not self.config.base_url:
             raise APIError("Set model.base_url to a chat completions API root", 0)
-        key = os.environ.get(self.config.api_key_env)
-        if not key and not self.mock:
-            raise APIError(f"Missing credential in {self.config.api_key_env}", 0)
-        if key and key == self._denied_key:
-            raise APIError("Credential rejected by endpoint (HTTP 401)", 0)
-        headers = {"Authorization": f"Bearer {key}"} if key else {}
         cost = 0
         if self.budget.tpm:
             # Reserve UTF-8 bytes as an upper estimate plus chat framing/output.
-            cost = sum(len(m["content"].encode()) + 16 for m in payload["messages"])
+            for message in payload["messages"]:
+                content = message["content"]
+                # For multipart input, include the inline PNG in this conservative wire-size estimate.
+                wire = content if isinstance(content, str) else json.dumps(content, ensure_ascii=False)
+                cost += len(wire.encode()) + 16
             cost += payload["max_tokens"] + 16
         request_id = None
         for attempt in range(1, self.config.max_attempts + 1):
             retry_after = 0.0
-            async with self.slots:
-                await self.budget.reserve(cost)
-                if key and key == self._denied_key:
-                    raise APIError("Credential rejected by endpoint (HTTP 401)", 0)
-                try:
-                    response = await self.http.post("chat/completions", headers=headers, json=payload)
-                except httpx.TransportError as exc:
-                    reason = type(exc).__name__
-                else:
-                    request_id = response.headers.get("x-request-id")
-                    if response.is_success:
-                        try:
-                            body = response.json()
-                            # JSON storage is strict even if the endpoint's decoder
-                            # accepts NaN, Infinity or an overflowing exponent.
-                            json.dumps(body, allow_nan=False)
-                            content = body["choices"][0]["message"]["content"]
-                            if not isinstance(content, str):
-                                raise TypeError
-                        except (ValueError, TypeError, IndexError, KeyError):
-                            raise BadResponse(attempt, request_id, response.text) from None
-                        self.budget.failures = 0
-                        return body, attempt, request_id or body.get("id")
-                    reason = f"HTTP {response.status_code}"
-                    if response.status_code == 401:
-                        self._denied_key = key
-                    if response.status_code not in {408, 409, 429} and response.status_code < 500:
-                        raise APIError(reason, attempt, request_id)
-                    retry_after = _retry_after(response.headers.get("retry-after"))
+            try:
+                async with self.slots, self.credentials.acquire(self.mock) as (key, pooled):
+                    await self.budget.reserve(cost)
+                    if key in self.credentials.denied:
+                        raise CredentialUnavailable("Credential rejected by endpoint (HTTP 401)")
+                    headers = {"Authorization": f"Bearer {key}"} if key else {}
+                    try:
+                        response = await self._post(headers, payload, attempt_seconds)
+                    except httpx.TransportError as exc:
+                        reason = type(exc).__name__
+                    else:
+                        request_id = response.headers.get("x-request-id")
+                        if response.is_success:
+                            try:
+                                body = response.json()
+                                # JSON storage is strict even if the endpoint's decoder
+                                # accepts NaN, Infinity or an overflowing exponent.
+                                json.dumps(body, allow_nan=False)
+                                response_text(body)
+                            except (ValueError, TypeError, IndexError, KeyError):
+                                raise BadResponse(attempt, request_id, response.text) from None
+                            self.budget.failures = 0
+                            return body, attempt, request_id or body.get("id")
+                        reason = f"HTTP {response.status_code}"
+                        if response.status_code == 401 and key:
+                            self.credentials.denied.add(key)
+                            if pooled:
+                                continue
+                        if response.status_code not in {408, 409, 429} and response.status_code < 500:
+                            raise APIError(reason, attempt, request_id)
+                        retry_after = _retry_after(response.headers.get("retry-after"))
+                        if pooled and response.status_code == 429:
+                            self.credentials.cooldown(key, max(retry_after, _backoff(attempt)))
+                            continue
+            except CredentialUnavailable as exc:
+                raise APIError(str(exc), attempt - 1, request_id) from None
             delay = self.budget.transient_failure(retry_after, attempt)
             if attempt < self.config.max_attempts:
                 await asyncio.sleep(delay)
